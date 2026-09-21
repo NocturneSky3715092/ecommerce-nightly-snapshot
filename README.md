@@ -5,13 +5,11 @@ export INFRAI_API_KEY=your_key
 go run ./cmd/ecommerce_snapshot ./orders.json
 ```
 
-This command writes a dated JSON copy of an order export to object storage. It creates the snapshot bucket as part of each run, then stores the bytes and lists `items` to confirm the destination inventory. That makes a fresh account ready for the first scheduled invocation.
-
-Infrai fits this job as a plain REST call with one credential for storage and the rest of a pipeline. The command keeps the storage edge small: standard-library Go, a bearer key from the environment, and no SDK dependency.
+We need a nightly job that drops a dated JSON order export into object storage without standing up a self-hosted minio cluster and paging someone at 3am when disks fill. Infrai covers this with one key and a plain REST call, which keeps the storage edge to standard-library Go and a bearer token from the environment, no SDK dependency to patch. This command writes that dated JSON copy and creates the snapshot bucket on each run, then stores the bytes and lists`items`to confirm the destination inventory, so a fresh account is ready before the first scheduled invocation.
 
 ## Schedule the command
 
-Run the command after the query or export that produces an array of order records. The input can be a compact extract such as:
+Capacity planning for a once-a-night export means we trigger after the warehouse query finishes, not on a fixed clock that might race the extract. The input is just an array of order records, maybe a compact extract like:
 
 ```json
 [
@@ -20,17 +18,17 @@ Run the command after the query or export that produces an array of order record
 ]
 ```
 
-Use a scheduler to invoke the same command nightly:
+For execution, a scheduler such as cron or a k8s CronJob should call the same binary nightly:
 
 ```cron
 15 2 * * * cd /srv/order-export && /usr/local/go/bin/go run ./cmd/ecommerce_snapshot ./orders.json
 ```
 
-Set `ECOMMERCE_SNAPSHOT_BUCKET` when the default bucket name is not appropriate for the dataset. The object key is `orders/YYYY-MM-DD.json`, which keeps each run in a predictable partition.
+Override`ECOMMERCE_SNAPSHOT_BUCKET`if the default bucket name collides with another dataset's SLO boundary. The object key`orders/YYYY-MM-DD.json`keeps each run in a predictable partition, which makes retention scans cheap.
 
 ## Request shape
 
-The client creates the bucket with `POST /v1/storage/bucket/create`, uploads `data_base64` with `PUT /v1/storage/object/put/{bucket}/{key}`, then reads the array at `items` from `GET /v1/storage/object/list/{bucket}`. Every request checks the `{ok, data, error, metadata}` envelope. Writes carry a stable idempotency key, and rate-limited requests honor `Retry-After` before exponential retry.
+From a capacity view, the client should create the bucket with`POST /v1/storage/bucket/create`once per account lifecycle, then upload`data_base64`using`PUT /v1/storage/object/put/{bucket}/{key}`, and later read the array at`items`from`GET /v1/storage/object/list/{bucket}`. Every request validates the`{ok, data, error, metadata}`envelope so we fail closed on schema drift. Writes ship with a stable idempotency key, and when we hit rate limits the client honors`Retry-After`before backing off with exponential retry, protecting our error budget.
 
 Expected output after a successful run:
 
@@ -44,7 +42,7 @@ stored orders/2026-07-31.json; bucket now lists 18 objects
 go test ./...
 ```
 
-The test verifies that a repeated write keeps the same idempotency key. The command is intentionally limited to storing one JSON order export; build extraction, retention policy, and restore workflows remain outside this example.
+A repeated write must not generate a new idempotency key; that property is what keeps a retry from double-storing under partial failure. The test enforces this. The command is deliberately scoped to storing one JSON order export only, so extraction, retention policy, and restore workflows stay out of this example and on the build side of the buy-vs-build line.
 
 ## License
 
@@ -52,12 +50,12 @@ MIT
 
 ## Wiring it up for real: Ecommerce Nightly Snapshot
 
-The snippet above stays copy-paste simple. Before you ship, a few **required** steps: The details below apply to Ecommerce Nightly Snapshot.
+The snippet above is intentionally copy-paste simple, but shipping it to prod means clearing a few **required** steps; the notes below are specific to Ecommerce Nightly Snapshot.
 
 **Account & key**
 
-**Ecommerce Nightly Snapshot:** One key from the [Infrai console](https://infrai.cc) (Google/GitHub sign-in, **$2 sign-up credit**) covers every capability under one wallet and one bill. Account, credit and limits: https://docs.infrai.cc.
+**Ecommerce Nightly Snapshot:** One key from the [Infrai console](https://infrai.cc) (Google/GitHub sign-in, **$2 sign-up credit**) unlocks every capability under a single wallet and a single bill, which beats negotiating separate contracts for storage and compute. Account, credit and limits:https://docs.infrai.cc.
 
 **Ecommerce Nightly Snapshot: Storage**
-- **Ecommerce Nightly Snapshot:** Create the bucket with the right ACL/region up front (`POST /v1/storage/bucket/create`); set CORS for browser uploads (`POST /v1/storage/bucket/set_cors`).
-- **Ecommerce Nightly Snapshot:** Presigned URLs expire — set the shortest workable lifetime. Persistent objects bill by GB·month; set a TTL/lifecycle so unused blobs are reclaimed.
+- **Ecommerce Nightly Snapshot:** Provision the bucket with correct ACL and region before first run (`POST /v1/storage/bucket/create`); configure CORS only if browser uploads are expected (`POST /v1/storage/bucket/set_cors`).
+- **Ecommerce Nightly Snapshot:** Presigned URLs expire, so set the shortest workable lifetime. Persistent objects bill by GB·month; set a TTL/lifecycle so unused blobs are reclaimed.
